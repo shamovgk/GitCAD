@@ -1,0 +1,28 @@
+# Build directories
+build/
+out/
+cmake-build-*/
+
+# IDE
+.vscode/
+.vs/
+*.user
+
+# Compiled objects
+*.o
+*.obj
+*.exe
+*.dll
+*.so
+*.dylib
+
+# CMake cache
+CMakeCache.txt
+CMakeFiles/
+CMakeScripts/
+compile_commands.json
+
+# GitCAD local repo data (never commit test repos)
+.gitcad/
+
+test-repo/
