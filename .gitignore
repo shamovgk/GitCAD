@@ -26,3 +26,6 @@ compile_commands.json
 .gitcad/
 
 test-repo/
+remote-repo/
+colleague-http-repo/
+colleague-repo/

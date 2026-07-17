@@ -6,16 +6,19 @@
 #include <fstream>
 #include <algorithm>
 #include <set>
+#include <cstring>
 
 namespace gitcad {
 
 Repository::Repository(std::filesystem::path repoRoot)
-    : repoRoot_(repoRoot), store_(repoRoot), index_(repoRoot), refs_(repoRoot) {}
+    : repoRoot_(repoRoot), store_(repoRoot), index_(repoRoot), refs_(repoRoot),
+      config_(repoRoot), ignore_(repoRoot) {}
 
 bool Repository::init() {
     bool created = store_.init();
     refs_.init();
     index_.load();
+    config_.load();
     return created;
 }
 
@@ -25,11 +28,16 @@ bool Repository::isInitialized() const {
 
 ObjectId Repository::add(const std::filesystem::path& filePath) {
     index_.load();
-    ObjectId blobId = store_.writeBlob(filePath);
+    ignore_.load();
 
     auto relative = std::filesystem::relative(
         std::filesystem::absolute(filePath), repoRoot_).generic_string();
 
+    if (ignore_.isIgnored(relative)) {
+        throw std::runtime_error("File is ignored by .gitcadignore: " + relative);
+    }
+
+    ObjectId blobId = store_.writeBlob(filePath);
     index_.stage(relative, blobId);
     index_.save();
     return blobId;
@@ -44,10 +52,13 @@ ObjectId Repository::commit(const std::string& message, const std::string& autho
     Tree tree = Tree::fromEntries(index_.entries());
     ObjectId treeId = tree.save(store_);
 
+    config_.load();
+    std::string resolvedAuthor = author.empty() ? config_.authorName() : author;
+
     Commit c;
     c.treeId = treeId;
     c.parentId = refs_.resolveHead();
-    c.author = author;
+    c.author = resolvedAuthor;
     c.message = message;
     c.timestamp = std::chrono::duration_cast<std::chrono::seconds>(
         std::chrono::system_clock::now().time_since_epoch()).count();
@@ -298,6 +309,231 @@ MergeResult Repository::merge(const std::string& branchName, const std::string& 
     index_.save();
 
     return MergeResult{true, commitId, {}};
+}
+
+std::optional<GeometryDiffResult> Repository::diffGeometry(const ObjectId& fromCommit,
+                                                             const ObjectId& toCommit,
+                                                             const std::string& path) {
+    auto oldEntries = treeEntriesForCommit(fromCommit);
+    auto newEntries = treeEntriesForCommit(toCommit);
+
+    auto oldIt = oldEntries.find(path);
+    auto newIt = newEntries.find(path);
+    if (oldIt == oldEntries.end() || newIt == newEntries.end()) {
+        return std::nullopt;
+    }
+
+    auto oldData = store_.readBlob(oldIt->second);
+    auto newData = store_.readBlob(newIt->second);
+    if (!oldData || !newData) return std::nullopt;
+
+    return GeometryDiff::compare(path, *oldData, *newData);
+}
+namespace {
+
+// Serializes a parsed mesh back into binary STL bytes, so the viewer
+// (which only knows how to render STL) can display any supported format.
+std::vector<std::uint8_t> meshToStlBytes(const StlMesh& mesh) {
+    std::vector<std::uint8_t> out;
+    out.resize(84);
+    std::uint32_t triCount = static_cast<std::uint32_t>(mesh.triangles.size());
+    std::memcpy(out.data() + 80, &triCount, 4);
+
+    for (const auto& tri : mesh.triangles) {
+        std::uint8_t buf[50] = {0};
+        std::memcpy(buf, &tri.normal, 12);
+        std::memcpy(buf + 12, &tri.vertices[0], 12);
+        std::memcpy(buf + 24, &tri.vertices[1], 12);
+        std::memcpy(buf + 36, &tri.vertices[2], 12);
+        out.insert(out.end(), buf, buf + 50);
+    }
+    return out;
+}
+
+}
+
+void Repository::exportView(const ObjectId& commitId, const std::string& path,
+                             const std::filesystem::path& outputHtml) {
+    auto entries = treeEntriesForCommit(commitId);
+    auto it = entries.find(path);
+    if (it == entries.end()) {
+        throw std::runtime_error("File not found in commit: " + path);
+    }
+    auto data = store_.readBlob(it->second);
+    if (!data) {
+        throw std::runtime_error("Blob missing for: " + path);
+    }
+
+    auto mesh = MeshAdapterRegistry::parseByExtension(path, *data);
+    if (!mesh) {
+        throw std::runtime_error("Unsupported or unparsable mesh format: " + path);
+    }
+
+    ViewerExport::generateSingleView(outputHtml, meshToStlBytes(*mesh), path);
+}
+
+void Repository::exportDiffView(const ObjectId& fromCommit, const ObjectId& toCommit,
+                                 const std::string& path, const std::filesystem::path& outputHtml) {
+    auto oldEntries = treeEntriesForCommit(fromCommit);
+    auto newEntries = treeEntriesForCommit(toCommit);
+
+    auto oldIt = oldEntries.find(path);
+    auto newIt = newEntries.find(path);
+    if (oldIt == oldEntries.end() || newIt == newEntries.end()) {
+        throw std::runtime_error("File not found in one of the commits: " + path);
+    }
+
+    auto oldData = store_.readBlob(oldIt->second);
+    auto newData = store_.readBlob(newIt->second);
+    if (!oldData || !newData) {
+        throw std::runtime_error("Blob missing for: " + path);
+    }
+
+    auto oldMesh = MeshAdapterRegistry::parseByExtension(path, *oldData);
+    auto newMesh = MeshAdapterRegistry::parseByExtension(path, *newData);
+    if (!oldMesh || !newMesh) {
+        throw std::runtime_error("Unsupported or unparsable mesh format: " + path);
+    }
+
+    ViewerExport::generateDiffView(outputHtml, meshToStlBytes(*oldMesh), meshToStlBytes(*newMesh), path);
+}
+
+bool Repository::isHttpUrl(const std::string& target) {
+    return target.rfind("http://", 0) == 0 || target.rfind("https://", 0) == 0;
+}
+
+void Repository::push(const std::string& remoteTarget, const std::string& branch) {
+    auto localHead = refs_.resolveBranch(branch);
+    if (!localHead) {
+        throw std::runtime_error("Local branch has no commits: " + branch);
+    }
+
+    if (isHttpUrl(remoteTarget)) {
+        HttpRemote remote(remoteTarget);
+        remote.pushObjectGraph(store_, *localHead);
+        remote.updateBranch(branch, *localHead);
+    } else {
+        Remote remote(remoteTarget);
+        if (!remote.exists()) {
+            throw std::runtime_error("Remote repository not found: " + remoteTarget);
+        }
+        remote.pushObjectGraph(store_, *localHead);
+        remote.updateBranch(branch, *localHead);
+    }
+}
+
+void Repository::pull(const std::string& remoteTarget, const std::string& branch) {
+    std::optional<ObjectId> remoteHead;
+
+    if (isHttpUrl(remoteTarget)) {
+        HttpRemote remote(remoteTarget);
+        remoteHead = remote.resolveBranch(branch);
+        if (!remoteHead) throw std::runtime_error("Remote branch has no commits: " + branch);
+        remote.fetchObjectGraph(store_, *remoteHead);
+    } else {
+        Remote remote(remoteTarget);
+        if (!remote.exists()) throw std::runtime_error("Remote repository not found: " + remoteTarget);
+        remoteHead = remote.resolveBranch(branch);
+        if (!remoteHead) throw std::runtime_error("Remote branch has no commits: " + branch);
+        remote.fetchObjectGraph(store_, *remoteHead);
+    }
+
+    refs_.updateBranch(branch, *remoteHead);
+
+    if (refs_.currentBranch() == branch) {
+        auto entries = treeEntriesForCommit(*remoteHead);
+        for (const auto& [path, blobId] : entries) {
+            auto data = store_.readBlob(blobId);
+            if (!data) continue;
+            auto fullPath = repoRoot_ / path;
+            std::filesystem::create_directories(fullPath.parent_path());
+            std::ofstream out(fullPath, std::ios::binary | std::ios::trunc);
+            out.write(reinterpret_cast<const char*>(data->data()),
+                       static_cast<std::streamsize>(data->size()));
+        }
+        index_.clear();
+        for (const auto& [path, blobId] : entries) {
+            index_.stage(path, blobId);
+        }
+        index_.save();
+    }
+}
+
+void Repository::cloneRepo(const std::string& remoteTarget,
+                            const std::filesystem::path& targetPath,
+                            const std::string& branch) {
+    std::filesystem::create_directories(targetPath);
+    Repository repo(targetPath);
+    repo.init();
+
+    std::optional<ObjectId> remoteHead;
+
+    if (isHttpUrl(remoteTarget)) {
+        HttpRemote remote(remoteTarget);
+        remoteHead = remote.resolveBranch(branch);
+        if (!remoteHead) throw std::runtime_error("Remote branch has no commits: " + branch);
+        remote.fetchObjectGraph(repo.store_, *remoteHead);
+    } else {
+        Remote remote(remoteTarget);
+        if (!remote.exists()) throw std::runtime_error("Remote repository not found: " + remoteTarget);
+        remoteHead = remote.resolveBranch(branch);
+        if (!remoteHead) throw std::runtime_error("Remote branch has no commits: " + branch);
+        remote.fetchObjectGraph(repo.store_, *remoteHead);
+    }
+
+    repo.refs_.updateBranch(branch, *remoteHead);
+    repo.checkout(branch);
+}
+
+void Repository::serve(const std::string& host, int port) {
+    HttpServer server(repoRoot_);
+    server.listen(host, port);
+}
+
+void Repository::setConfig(const std::string& key, const std::string& value) {
+    config_.load();
+    config_.set(key, value);
+    config_.save();
+}
+
+std::optional<std::string> Repository::getConfig(const std::string& key) const {
+    Config cfg(repoRoot_);
+    cfg.load();
+    return cfg.get(key);
+}
+
+std::string Repository::authorName() const {
+    Config cfg(repoRoot_);
+    cfg.load();
+    return cfg.authorName();
+}
+
+std::optional<DrawingDiffResult> Repository::diffDrawing(const ObjectId& fromCommit,
+                                                           const ObjectId& toCommit,
+                                                           const std::string& path) {
+    auto oldEntries = treeEntriesForCommit(fromCommit);
+    auto newEntries = treeEntriesForCommit(toCommit);
+
+    auto oldIt = oldEntries.find(path);
+    auto newIt = newEntries.find(path);
+    if (oldIt == oldEntries.end() || newIt == newEntries.end()) {
+        return std::nullopt;
+    }
+
+    auto oldData = store_.readBlob(oldIt->second);
+    auto newData = store_.readBlob(newIt->second);
+    if (!oldData || !newData) return std::nullopt;
+
+    return DrawingDiff::compare(path, *oldData, *newData);
+}
+
+void Repository::exportDxfDiffView(const ObjectId& fromCommit, const ObjectId& toCommit,
+                                    const std::string& path, const std::filesystem::path& outputHtml) {
+    auto result = diffDrawing(fromCommit, toCommit, path);
+    if (!result || !result->comparable) {
+        throw std::runtime_error("File not comparable as DXF drawing: " + path);
+    }
+    ViewerExport::generateDxfDiffView(outputHtml, *result, path);
 }
 
 } // namespace gitcad

@@ -4,17 +4,15 @@
 
 ## Сборка
 
-​```bash
-cmake -S . -B build
-cmake --build build
-​```
+    cmake -S . -B build 
+    cmake --build build
+
 
 ## Использование (MVP)
 
-​```bash
-../build/cli/Debug/gitcad.exe init
-../build/cli/Debug/gitcad.exe hash-object file.txt
-​```
+    ../build/cli/Debug/gitcad.exe init  
+    ../build/cli/Debug/gitcad.exe hash-object file.txt
+
 
 ## Структура проекта
 
